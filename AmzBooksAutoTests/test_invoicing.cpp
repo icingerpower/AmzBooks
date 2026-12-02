@@ -2250,8 +2250,8 @@ void TestInvoicing::test_batchGenerateInvoices_perOrderAddress_113_3049283_55242
 
     const QString usText = extractPdfText(usPdfPath);
     QVERIFY2(!usText.isEmpty(), "pdftotext returned empty output for US invoice");
-    QVERIFY2(usText.contains(QStringLiteral("SHERMAN OAKS")),
-             qPrintable(QStringLiteral("US invoice missing SHERMAN OAKS:\n%1").arg(usText)));
+    QVERIFY2(usText.contains(QStringLiteral("SHERMAN OAKS, CA")),
+             qPrintable(QStringLiteral("US invoice missing 'SHERMAN OAKS, CA':\n%1").arg(usText)));
     QVERIFY2(usText.contains(QStringLiteral("=> US")),
              qPrintable(QStringLiteral("US invoice missing '=> US':\n%1").arg(usText)));
     QVERIFY2(!usText.contains(QStringLiteral("Calgary")),
@@ -2263,8 +2263,8 @@ void TestInvoicing::test_batchGenerateInvoices_perOrderAddress_113_3049283_55242
 
     const QString caText = extractPdfText(caPdfPath);
     QVERIFY2(!caText.isEmpty(), "pdftotext returned empty output for CA invoice");
-    QVERIFY2(caText.contains(QStringLiteral("Calgary")),
-             qPrintable(QStringLiteral("CA invoice missing Calgary:\n%1").arg(caText)));
+    QVERIFY2(caText.contains(QStringLiteral("Calgary, Alberta")),
+             qPrintable(QStringLiteral("CA invoice missing 'Calgary, Alberta':\n%1").arg(caText)));
     QVERIFY2(caText.contains(QStringLiteral("T3G 4Z1")),
              qPrintable(QStringLiteral("CA invoice missing T3G 4Z1:\n%1").arg(caText)));
     QVERIFY2(caText.contains(QStringLiteral("=> CA")),
@@ -2385,7 +2385,7 @@ void TestInvoicing::test_batchGenerateInvoices_refundInvoicingInfoAndVatPreserve
     addrMap.insert(QStringLiteral("405-1111111-2222222"),
                    Address(QStringLiteral("Jean Dupont"), QStringLiteral("10 rue de Rivoli"), QString(), QString(),
                            QStringLiteral("Paris"), QStringLiteral("75001"), QStringLiteral("FR"),
-                           QString(), QString(), QString(), QString(), QString()));
+                           QStringLiteral("--"), QString(), QString(), QString(), QString()));
     orderManager.recordAddressesTo(addrMap);
 
     orderManager.recordInvoicingInfo(QStringLiteral("NfCCrphxJ"), &usInfo);
@@ -2490,8 +2490,10 @@ void TestInvoicing::test_batchGenerateInvoices_refundInvoicingInfoAndVatPreserve
     QVERIFY(qAbs(persistedUsRef->getItems().first().getTotalTaxed() - (-29.99)) < 0.01);
 
     // 3. FR VAT sale & refund must preserve 20% VAT (20.00 HT / 4.00 TVA / 24.00 TTC)
+    //    and ignore placeholder "--" in stateOrRegion.
     const QString frSaleText = extractPdfText(frSalePdf);
     QVERIFY2(frSaleText.contains(QStringLiteral("Paris")), qPrintable(frSaleText));
+    QVERIFY2(!frSaleText.contains(QStringLiteral("Paris, --")), qPrintable(frSaleText));
     QVERIFY2(frSaleText.contains(QStringLiteral("20.00 %")), qPrintable(frSaleText));
     QVERIFY2(frSaleText.contains(QStringLiteral("Total HT 20.00 EUR")), qPrintable(frSaleText));
     QVERIFY2(frSaleText.contains(QStringLiteral("TVA 4.00 EUR")), qPrintable(frSaleText));

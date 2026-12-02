@@ -627,7 +627,18 @@ void InvoiceGenerator::generateInvoice(
     QString destAddr1 = addressTo.getAddressLine1();
     QString destAddr2 = addressTo.getAddressLine2();
     QString destPostal = addressTo.getPostalCode();
-    QString destCity = addressTo.getCity();
+    QString destCity = addressTo.getCity().trimmed();
+    const QString destState = addressTo.getStateOrRegion().trimmed();
+    if (!destState.isEmpty()
+            && destState != QLatin1String("-")
+            && destState != QLatin1String("--")
+            && destState.compare(destCity, Qt::CaseInsensitive) != 0) {
+        if (!destCity.isEmpty()) {
+            destCity = QStringLiteral("%1, %2").arg(destCity, destState);
+        } else {
+            destCity = destState;
+        }
+    }
     QString destCountry = addressTo.getCountryCode(); // Should translate or map code to name? Keeping code for now is safer or map elsewhere
     
     // Format dates
