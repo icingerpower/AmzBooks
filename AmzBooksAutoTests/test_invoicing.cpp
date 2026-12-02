@@ -2,6 +2,7 @@
 #include <QTemporaryDir>
 #include <QCoreApplication>
 #include <QCoroTask>
+#include <QProcess>
 
 #include "books/InvoiceGenerator.h"
 #include "books/CompanyInfosTable.h"
@@ -99,6 +100,14 @@ private slots:
     // Feature: multiple articles and fractional quantity in a service sale
     void test_serviceSale_multipleArticles();
     void test_serviceSale_fractionalQuantity();
+
+    // Regression: batch invoice generation must use each order's own address
+    // (reproduces order 113-3049283-5524231 getting Calgary/CA from 702-9955728-0590654)
+    void test_batchGenerateInvoices_perOrderAddress_113_3049283_5524231();
+
+    // Regression: transaction refunds and batch generation must not leak another order's
+    // InvoicingInfo or existing invoice number, while preserving VAT amounts and rates.
+    void test_batchGenerateInvoices_refundInvoicingInfoAndVatPreserved();
 
 private:
     QTemporaryDir *m_tempDir = nullptr;
@@ -1209,33 +1218,37 @@ void TestInvoicing::test_regenerateInvoices()
     const QDate dateTo(2025, 2, 28);
     generator.regenerateInvoices(QDir(regenDir.path()), dateFrom, dateTo, orderManager);
 
-    // Helper to build expected PDF path in the regen output folder
+    // Helper to build expected PDF path in the regen output folder:
+    // YYYY/MM/<invoiceNumber>_<orderId>_<amount><CUR>.pdf
     auto sanitize = [](const QString &s) {
         QString r = s;
         r.replace('/', '-').replace('\\', '-');
         return r;
     };
-    auto regenPdf = [&](const QDate &d, const QString &invNum) {
-        return regenDir.filePath(QString("%1/%2/%3.pdf")
+    auto regenPdf = [&](const QDate &d, const QString &invNum, const QString &orderId,
+                        const InvoicingInfo &info) {
+        const QString amountSuffix = InvoiceGenerator::buildAmountSuffix(
+            info, d, companyInfos.getCurrency(), &currencyRates);
+        return regenDir.filePath(QString("%1/%2/%3_%4%5.pdf")
             .arg(d.year())
             .arg(d.month(), 2, 10, QChar('0'))
-            .arg(sanitize(invNum)));
+            .arg(sanitize(invNum), sanitize(orderId), amountSuffix));
     };
 
     // VERIFY 29: inv1 regenerated (Jan 2025 — in range)
-    QVERIFY(QFile::exists(regenPdf(date1, inv1)));
+    QVERIFY(QFile::exists(regenPdf(date1, inv1, orderId1, *infoRes1.value)));
 
     // VERIFY 30: inv2 regenerated (Feb 2025 — in range)
-    QVERIFY(QFile::exists(regenPdf(date2, inv2)));
+    QVERIFY(QFile::exists(regenPdf(date2, inv2, orderId2, *infoRes2.value)));
 
     // VERIFY 31: inv3 NOT regenerated (Mar 2025 — out of range)
-    QVERIFY(!QFile::exists(regenPdf(date3, inv3)));
+    QVERIFY(!QFile::exists(regenPdf(date3, inv3, orderId3, *infoRes3.value)));
 
     // VERIFY 32: revision base regenerated (Jan 2025 — in range)
-    QVERIFY(QFile::exists(regenPdf(dateRev, revNums[0])));
+    QVERIFY(QFile::exists(regenPdf(dateRev, revNums[0], orderIdRev, *infoResRevBase.value)));
 
     // VERIFY 33: revision R01 regenerated (Jan 2025 — in range)
-    QVERIFY(QFile::exists(regenPdf(dateRev, revNums[1])));
+    QVERIFY(QFile::exists(regenPdf(dateRev, revNums[1], orderIdRev, *infoResRevR.value)));
 
     // VERIFY 34: generator still has 5 records (regeneration must not alter the registry)
     QCOMPARE(generator.rowCount(), 5);
@@ -2083,6 +2096,420 @@ void TestInvoicing::test_invoiceNumber_usesShipmentDate_notGroupFirstDate()
     QVERIFY2(!inv2026.isEmpty(),
         qPrintable(QString("Expected an invoice with prefix '202602-' for the Feb 2026 order, "
                            "got: %1").arg(invoiceNumbers.join(", "))));
+}
+
+// ===========================================================================
+// Helper: extract plain text from a generated PDF using pdftotext.
+// ===========================================================================
+static QString extractPdfText(const QString &pdfPath)
+{
+    QProcess proc;
+    proc.start(QStringLiteral("pdftotext"), {pdfPath, QStringLiteral("-")});
+    if (!proc.waitForFinished(10000) || proc.exitCode() != 0) {
+        return {};
+    }
+    return QString::fromUtf8(proc.readAllStandardOutput());
+}
+
+// ===========================================================================
+// test_batchGenerateInvoices_perOrderAddress_113_3049283_5524231
+//
+// Reproduces the exact bug on order 113-3049283-5524231 (SHERMAN OAKS, CA, US)
+// imported from Amazon FBA Invoicing together with Canadian order
+// 702-9955728-0590654 (T3G 4Z1 Calgary, CA).
+//
+// Both orders share (Amazon, Unknown, OutOfScope). Because 702-... sorts after
+// 113-... alphabetically, the shared entry.addressTo gets overwritten with
+// Calgary / CA and stamped onto 113-3049283-5524231's PDF.
+// ===========================================================================
+void TestInvoicing::test_batchGenerateInvoices_perOrderAddress_113_3049283_5524231()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+
+    // Exact CSV rows from invoicing-fba-us_2026-11-05.csv
+    const QString csvContent = QStringLiteral(
+        "\"Amazon Order Id\",\"Merchant Order Id\",\"Shipment ID\",\"Shipment Item Id\","
+        "\"Amazon Order Item Id\",\"Merchant Order Item Id\",\"Purchase Date\",\"Payments Date\","
+        "\"Shipment Date\",\"Reporting Date\",\"Buyer Email\",\"Buyer Name\",\"Buyer Phone Number\","
+        "\"Merchant SKU\",\"Title\",\"Shipped Quantity\",\"Currency\",\"Item Price\",\"Item Tax\","
+        "\"Shipping Price\",\"Shipping Tax\",\"Gift Wrap Price\",\"Gift Wrap Tax\","
+        "\"Ship Service Level\",\"Recipient Name\",\"Shipping Address 1\",\"Shipping Address 2\","
+        "\"Shipping Address 3\",\"Shipping City\",\"Shipping State\",\"Shipping Postal Code\","
+        "\"Shipping Country Code\",\"Shipping Phone Number\",\"Billing Address 1\","
+        "\"Billing Address 2\",\"Billing Address 3\",\"Billing City\",\"Billing State\","
+        "\"bill-postal-code\",\"bill-country\",\"Item Promo Discount\",\"Shipment Promo Discount\","
+        "\"Carrier\",\"Tracking Number\",\"Estimated Arrival Date\",\"FC\",\"Fulfillment Channel\","
+        "\"Sales Channel\"\n"
+        "\"702-9955728-0590654\",,\"NkGtZHMWT\",\"D1tf0Tf37h0RR\",\"173863119781241\",,"
+        "\"2026-10-31T15:13:38-07:00\",\"2026-11-03T23:14:24-08:00\",\"2026-11-03T22:05:52-08:00\","
+        "\"2026-11-04T00:05:57-08:00\",\"rsh2xqjk0bxsy57@marketplace.amazon.ca\",\"\",\"\","
+        "\"CJYD197190107GT\",\"Musuly Dark Blue Burkini Modest and Full Body Swimsuit with Ruffles and Skirt (Dark Blue Navy, S=4)\","
+        "\"1\",\"CAD\",\"42.99\",\"2.15\",\"5.90\",\"0.00\",\"0.00\",\"0.00\",\"Standard\","
+        "\"\",\"\",\"\",\"\",\"Calgary\",\"Alberta\",\"T3G 4Z1\",\"CA\",\"\",\"\",\"\",\"\","
+        "\"Calgary\",\"Alberta\",\"T3G 4Z1\",\"CA\",\"0.00\",\"-5.90\",\"AMZN_CA\","
+        "\"TBC082351157009\",\"2026-11-04T20:00:00-08:00\",\"YEG2\",\"AFN\",\"amazon.ca\"\n"
+        "\"113-3049283-5524231\",,\"NsYSFxKqn\",\"DZGWC8p17s00R\",\"173576867576001\",,"
+        "\"2026-10-28T11:34:22-07:00\",\"2026-10-28T21:30:10-07:00\",\"2026-10-28T20:15:38-07:00\","
+        "\"2026-10-28T22:15:43-07:00\",\"9wgz3cq8fqj8j9r@marketplace.amazon.com\",\"\",\"\","
+        "\"CJYD196842510JQ\",\"Men's Kaftan - Muslim Robe Thobe Caftan (Beige, M)\","
+        "\"1\",\"USD\",\"32.99\",\"3.38\",\"1.49\",\"0.00\",\"0.00\",\"0.00\",\"Expedited\","
+        "\"\",\"\",\"\",\"\",\"SHERMAN OAKS\",\"CA\",\"\",\"US\",\"\",\"\",\"\",\"\","
+        "\"\",\"\",\"\",\"\",\"0.00\",\"-1.49\",\"AMZN_US\","
+        "\"TBA335967653126\",\"2026-10-29T05:00:00-07:00\",\"LGB7\",\"AFN\",\"amazon.com\"\n");
+
+    const QString csvPath = tempDir.filePath(QStringLiteral("invoicing-fba-us_test.csv"));
+    {
+        QFile f(csvPath);
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Text));
+        f.write(csvContent.toUtf8());
+    }
+
+    ImporterFileAmazonFbaInvoicing importer(tempDir.path());
+    AbstractImporter::ReturnOrderInfos importRes = QCoro::waitFor(importer.loadReport(csvPath));
+    QVERIFY2(importRes.errorReturned.isEmpty(), qPrintable(importRes.errorReturned));
+    QVERIFY(importRes.orderInfos != nullptr);
+    QCOMPARE(importRes.orderInfos->shipments.size(), 2);
+
+    OrderManager orderManager(tempDir.path());
+    const ActivitySource source = importer.getActivitySource();
+
+    // Resolve taxes using TaxResolver (mirrors PaneOrderFiles import flow)
+    TaxResolver taxResolver(tempDir.path());
+    QList<Shipment> resolvedShipments;
+    for (const auto &ship : std::as_const(importRes.orderInfos->shipments)) {
+        QList<Activity> resolvedActs;
+        for (const auto &act : ship.getActivities()) {
+            const auto ctx = taxResolver.getTaxContext(
+                act.getDateTime(), act.getCountryCodeFrom(), act.getCountryCodeTo(),
+                act.getSaleType(), act.getIsCompany(), act.getVatTerritoryFrom(), act.getVatTerritoryTo());
+            auto resAct = Activity::create(
+                act.getEventId(), act.getActivityId(), act.getSubActivityId(),
+                act.getDateTime(), act.getDateTimeTax(), act.getCurrency(),
+                act.getCountryCodeFrom(), act.getCountryCodeTo(), act.getIsCompany(),
+                ctx.countryCodeVatPaidTo, Amount(act.getAmountTaxed(), act.getAmountTaxesSource()),
+                TaxSource::SelfComputed, ctx.taxDeclaringCountryCode,
+                ctx.taxScheme, ctx.taxJurisdictionLevel, act.getSaleType(),
+                act.getVatTerritoryFrom(), act.getVatTerritoryTo());
+            QVERIFY(resAct.ok());
+            resolvedActs.append(*resAct.value);
+        }
+        resolvedShipments.append(Shipment(resolvedActs, ship.customerAccount(), ship.isGrouped()));
+    }
+
+    QList<OrderManager::ShipmentFromSourceEntry> entries;
+    for (const auto &ship : std::as_const(resolvedShipments)) {
+        entries.append({ship.getActivities().first().getEventId(), &ship, QDate(), true, false});
+    }
+    orderManager.recordShipmentsFromSource(&source, entries);
+
+    QHash<QString, Address> addrMap;
+    for (const auto &addr : std::as_const(importRes.orderInfos->orderAddresses)) {
+        addrMap.insert(addr.orderId, addr.address);
+    }
+    orderManager.recordAddressesTo(addrMap);
+
+    for (const auto &inv : std::as_const(importRes.orderInfos->invoicingInfos)) {
+        orderManager.recordInvoicingInfo(inv.shipmentOrRefundId, &inv.invoicingInfo);
+    }
+
+    QDate pubDate(2026, 12, 1);
+    orderManager.publish(pubDate);
+
+    // Run batch invoice generation for 2026
+    const QDate from(2026, 1, 1);
+    const QDate to(2026, 12, 31);
+    auto noInvoicesMap = orderManager.get_channel_site_ShipmentAndRefundsNoInvoices(from, to);
+    QVERIFY(!noInvoicesMap.isNull());
+    QVERIFY(!noInvoicesMap->isEmpty());
+
+    CompanyInfosTable companyInfos(tempDir.path());
+    CompanyAddressTable companyAddress(tempDir.path());
+    companyAddress.insertRows(0, 1);
+    CurrencyRateManager currencyRates(tempDir.path(), "");
+    VatNumbersTable vatNumbers(tempDir.path());
+    InvoiceGenerator generator(tempDir.path(), &companyInfos, &companyAddress, &currencyRates, &vatNumbers);
+
+    QTemporaryDir outDir;
+    QVERIFY(outDir.isValid());
+    const auto batchRes = generator.generateInvoices(QDir(outDir.path()), from, *noInvoicesMap, orderManager);
+    QCOMPARE(batchRes.errors, 0);
+    QCOMPARE(batchRes.generated, 2);
+
+    QString usPdfPath;
+    QString caPdfPath;
+    for (const QString &p : std::as_const(batchRes.generatedPdfPaths)) {
+        if (p.contains(QStringLiteral("113-3049283-5524231"))) {
+            usPdfPath = p;
+        } else if (p.contains(QStringLiteral("702-9955728-0590654"))) {
+            caPdfPath = p;
+        }
+    }
+    QVERIFY2(!usPdfPath.isEmpty(), "Expected a generated PDF for US order 113-3049283-5524231");
+    QVERIFY2(!caPdfPath.isEmpty(), "Expected a generated PDF for CA order 702-9955728-0590654");
+
+    const QString usText = extractPdfText(usPdfPath);
+    QVERIFY2(!usText.isEmpty(), "pdftotext returned empty output for US invoice");
+    QVERIFY2(usText.contains(QStringLiteral("SHERMAN OAKS")),
+             qPrintable(QStringLiteral("US invoice missing SHERMAN OAKS:\n%1").arg(usText)));
+    QVERIFY2(usText.contains(QStringLiteral("=> US")),
+             qPrintable(QStringLiteral("US invoice missing '=> US':\n%1").arg(usText)));
+    QVERIFY2(!usText.contains(QStringLiteral("Calgary")),
+             qPrintable(QStringLiteral("US invoice wrongly contains Calgary:\n%1").arg(usText)));
+    QVERIFY2(!usText.contains(QStringLiteral("T3G 4Z1")),
+             qPrintable(QStringLiteral("US invoice wrongly contains T3G 4Z1:\n%1").arg(usText)));
+    QVERIFY2(!usText.contains(QStringLiteral("=> CA")),
+             qPrintable(QStringLiteral("US invoice wrongly contains '=> CA':\n%1").arg(usText)));
+
+    const QString caText = extractPdfText(caPdfPath);
+    QVERIFY2(!caText.isEmpty(), "pdftotext returned empty output for CA invoice");
+    QVERIFY2(caText.contains(QStringLiteral("Calgary")),
+             qPrintable(QStringLiteral("CA invoice missing Calgary:\n%1").arg(caText)));
+    QVERIFY2(caText.contains(QStringLiteral("T3G 4Z1")),
+             qPrintable(QStringLiteral("CA invoice missing T3G 4Z1:\n%1").arg(caText)));
+    QVERIFY2(caText.contains(QStringLiteral("=> CA")),
+             qPrintable(QStringLiteral("CA invoice missing '=> CA':\n%1").arg(caText)));
+    QVERIFY2(!caText.contains(QStringLiteral("SHERMAN OAKS")),
+             qPrintable(QStringLiteral("CA invoice wrongly contains SHERMAN OAKS:\n%1").arg(caText)));
+
+    // Also verify importer captured Shipping State ("CA") on the US address
+    const auto usAddr = orderManager.getAddressTo(QStringLiteral("113-3049283-5524231"));
+    QVERIFY(!usAddr.isNull());
+    QCOMPARE(usAddr->getCity(), QStringLiteral("SHERMAN OAKS"));
+    QCOMPARE(usAddr->getCountryCode(), QStringLiteral("US"));
+    QCOMPARE(usAddr->getStateOrRegion(), QStringLiteral("CA"));
+}
+
+// ===========================================================================
+// test_batchGenerateInvoices_refundInvoicingInfoAndVatPreserved
+//
+// Reproduces the related bug where:
+//   - US order 113-2550146-1437855 (29.99 USD) has a transaction refund
+//     (NfCCrphxJ-refund, -29.99 USD).
+//   - Canadian order 702-9955728-0590654 (42.99 CAD) in the same OutOfScope
+//     bucket already has an invoice number ("202610-OOS--AMZ-UNK-900") and
+//     another uninvoiced refund.
+//   - A French Domestic VAT order (24.00 EUR TTC = 20.00 HT + 4.00 VAT @ 20%)
+//     also has a transaction refund (-24.00 EUR).
+//
+// Verifies that:
+//   1. US sale gets its own base invoice number (not hijacked by CA's -900)
+//      and its own US address.
+//   2. US refund gets -29.99 USD and its own product ("Pradize Flower Sandals"),
+//      NOT CA's +42.99 CAD Burkini, both in the PDF and persisted in Orders.db.
+//   3. EU Domestic VAT sale and refund preserve exact 20% VAT amounts (+20/+4/+24
+//      and -20/-4/-24 EUR) and French customer address.
+// ===========================================================================
+void TestInvoicing::test_batchGenerateInvoices_refundInvoicingInfoAndVatPreserved()
+{
+    QTemporaryDir tempDir;
+    QVERIFY(tempDir.isValid());
+
+    OrderManager orderManager(tempDir.path());
+    const ActivitySource fbaSource{ActivitySourceType::Report, QStringLiteral("Amazon"), QString(), QStringLiteral("Amazon FBA Invoicing")};
+    const ActivitySource euSource{ActivitySourceType::Report, QStringLiteral("Amazon"), QStringLiteral("amazon.fr"), QStringLiteral("VAT Report")};
+
+    // 1. US sale (113-2550146-1437855, 29.99 USD, OutOfScope)
+    const QDate usDate(2026, 10, 15);
+    auto usActRes = Activity::create(
+        QStringLiteral("113-2550146-1437855"), QStringLiteral("NfCCrphxJ"), QString(),
+        QDateTime(usDate, QTime(14, 45)), QDateTime(usDate, QTime(14, 45)),
+        QStringLiteral("USD"), QStringLiteral("US"), QStringLiteral("US"), false, QString(),
+        Amount(29.99, 0.0), TaxSource::SelfComputed, QString(),
+        TaxScheme::OutOfScope, TaxJurisdictionLevel::Unknown, SaleType::Products);
+    QVERIFY(usActRes.ok());
+    Shipment usShip({*usActRes.value}, QString(), true);
+
+    auto usItemRes = LineItem::create(QStringLiteral("SKU-SANDALS"), QStringLiteral("Pradize Flower Sandals"), 29.99, 0.0, 1.0);
+    QVERIFY(usItemRes.ok());
+    auto usInfoRes = InvoicingInfo::create(&usShip, {*usItemRes.value});
+    QVERIFY(usInfoRes.ok());
+    InvoicingInfo usInfo = *usInfoRes.value;
+    usInfo.setCurrency(QStringLiteral("USD"));
+
+    // 2. CA sale (702-9955728-0590654, 42.99 CAD, OutOfScope) ALREADY invoiced,
+    //    plus an uninvoiced CA refund so it enters the same OutOfScope bucket.
+    const QDate caDate(2026, 10, 28);
+    auto caActRes = Activity::create(
+        QStringLiteral("702-9955728-0590654"), QStringLiteral("NkGtZHMWT"), QString(),
+        QDateTime(caDate, QTime(10, 0)), QDateTime(caDate, QTime(10, 0)),
+        QStringLiteral("CAD"), QStringLiteral("CA"), QStringLiteral("CA"), false, QString(),
+        Amount(42.99, 0.0), TaxSource::SelfComputed, QString(),
+        TaxScheme::OutOfScope, TaxJurisdictionLevel::Unknown, SaleType::Products);
+    QVERIFY(caActRes.ok());
+    Shipment caShip({*caActRes.value}, QString(), true);
+
+    auto caItemRes = LineItem::create(QStringLiteral("SKU-BURKINI"), QStringLiteral("Musuly Black Burkini"), 42.99, 0.0, 1.0);
+    QVERIFY(caItemRes.ok());
+    auto caInfoRes = InvoicingInfo::create(&caShip, {*caItemRes.value}, QStringLiteral("202610-OOS--AMZ-UNK-900"));
+    QVERIFY(caInfoRes.ok());
+    InvoicingInfo caInfo = *caInfoRes.value;
+    caInfo.setCurrency(QStringLiteral("CAD"));
+
+    // 3. EU Domestic FR VAT sale (24.00 EUR TTC = 20.00 HT + 4.00 VAT @ 20%)
+    const QDate frDate(2026, 10, 18);
+    auto frActRes = Activity::create(
+        QStringLiteral("405-1111111-2222222"), QStringLiteral("FRSHIP001"), QString(),
+        QDateTime(frDate, QTime(11, 0)), QDateTime(frDate, QTime(11, 0)),
+        QStringLiteral("EUR"), QStringLiteral("FR"), QStringLiteral("FR"), false, QStringLiteral("FR"),
+        Amount(24.00, 4.00), TaxSource::MarketplaceProvided, QStringLiteral("FR"),
+        TaxScheme::DomesticVat, TaxJurisdictionLevel::Country, SaleType::Products);
+    QVERIFY(frActRes.ok());
+    Shipment frShip({*frActRes.value}, QString(), true);
+
+    auto frItemRes = LineItem::create(QStringLiteral("SKU-VAT-FR"), QStringLiteral("Produit TVA France"), 24.00, 0.20, 1.0);
+    QVERIFY(frItemRes.ok());
+    auto frInfoRes = InvoicingInfo::create(&frShip, {*frItemRes.value});
+    QVERIFY(frInfoRes.ok());
+    InvoicingInfo frInfo = *frInfoRes.value;
+    frInfo.setCurrency(QStringLiteral("EUR"));
+
+    // Record sales, addresses, and invoicing infos
+    orderManager.recordShipmentsFromSource(&fbaSource, {
+        {QStringLiteral("113-2550146-1437855"), &usShip, QDate(), true, false},
+        {QStringLiteral("702-9955728-0590654"), &caShip, QDate(), true, false}
+    });
+    orderManager.recordShipmentsFromSource(&euSource, {
+        {QStringLiteral("405-1111111-2222222"), &frShip, QDate(), false, false}
+    });
+
+    QHash<QString, Address> addrMap;
+    addrMap.insert(QStringLiteral("113-2550146-1437855"),
+                   Address(QString(), QString(), QString(), QString(),
+                           QStringLiteral("SHERMAN OAKS"), QString(), QStringLiteral("US"),
+                           QStringLiteral("CA"), QString(), QString(), QString(), QString()));
+    addrMap.insert(QStringLiteral("702-9955728-0590654"),
+                   Address(QString(), QString(), QString(), QString(),
+                           QStringLiteral("Calgary"), QStringLiteral("T3G 4Z1"), QStringLiteral("CA"),
+                           QStringLiteral("Alberta"), QString(), QString(), QString(), QString()));
+    addrMap.insert(QStringLiteral("405-1111111-2222222"),
+                   Address(QStringLiteral("Jean Dupont"), QStringLiteral("10 rue de Rivoli"), QString(), QString(),
+                           QStringLiteral("Paris"), QStringLiteral("75001"), QStringLiteral("FR"),
+                           QString(), QString(), QString(), QString(), QString()));
+    orderManager.recordAddressesTo(addrMap);
+
+    orderManager.recordInvoicingInfo(QStringLiteral("NfCCrphxJ"), &usInfo);
+    orderManager.recordInvoicingInfo(QStringLiteral("NkGtZHMWT"), &caInfo);
+    orderManager.recordInvoicingInfo(QStringLiteral("FRSHIP001"), &frInfo);
+
+    // Create transaction refunds for all three orders
+    const QString usRefErr = QCoro::waitFor(orderManager.tryRecordRefund(
+        QStringLiteral("113-2550146-1437855"), -29.99, QStringLiteral("USD"),
+        QString(), QDate(2026, 10, 20), nullptr));
+    QVERIFY2(usRefErr.isEmpty(), qPrintable(usRefErr));
+
+    const QString caRefErr = QCoro::waitFor(orderManager.tryRecordRefund(
+        QStringLiteral("702-9955728-0590654"), -42.99, QStringLiteral("CAD"),
+        QString(), QDate(2026, 10, 30), nullptr));
+    QVERIFY2(caRefErr.isEmpty(), qPrintable(caRefErr));
+
+    const QString frRefErr = QCoro::waitFor(orderManager.tryRecordRefund(
+        QStringLiteral("405-1111111-2222222"), -24.00, QStringLiteral("EUR"),
+        QString(), QDate(2026, 10, 22), nullptr));
+    QVERIFY2(frRefErr.isEmpty(), qPrintable(frRefErr));
+
+    QDate pubDate(2026, 12, 1);
+    orderManager.publish(pubDate);
+
+    // Generate all pending invoices
+    const QDate from(2026, 1, 1);
+    const QDate to(2026, 12, 31);
+    auto noInvoicesMap = orderManager.get_channel_site_ShipmentAndRefundsNoInvoices(from, to);
+    QVERIFY(!noInvoicesMap.isNull());
+
+    CompanyInfosTable companyInfos(tempDir.path());
+    CompanyAddressTable companyAddress(tempDir.path());
+    companyAddress.insertRows(0, 1);
+    CurrencyRateManager currencyRates(tempDir.path(), "");
+    VatNumbersTable vatNumbers(tempDir.path());
+    InvoiceGenerator generator(tempDir.path(), &companyInfos, &companyAddress, &currencyRates, &vatNumbers);
+
+    QTemporaryDir outDir;
+    QVERIFY(outDir.isValid());
+    const auto batchRes = generator.generateInvoices(QDir(outDir.path()), from, *noInvoicesMap, orderManager);
+    QCOMPARE(batchRes.errors, 0);
+    // Expected: US sale + US refund + CA refund + FR sale + FR refund = 5 invoices
+    QCOMPARE(batchRes.generated, 5);
+
+    QString usSalePdf, usRefundPdf, caRefundPdf, frSalePdf, frRefundPdf;
+    for (const QString &p : std::as_const(batchRes.generatedPdfPaths)) {
+        const QString fname = QFileInfo(p).fileName();
+        if (fname.contains(QStringLiteral("113-2550146-1437855"))) {
+            if (fname.contains(QStringLiteral("-R01_"))) {
+                usRefundPdf = p;
+            } else {
+                usSalePdf = p;
+            }
+        } else if (fname.contains(QStringLiteral("702-9955728-0590654"))) {
+            caRefundPdf = p;
+        } else if (fname.contains(QStringLiteral("405-1111111-2222222"))) {
+            if (fname.contains(QStringLiteral("-R01_"))) {
+                frRefundPdf = p;
+            } else {
+                frSalePdf = p;
+            }
+        }
+    }
+
+    QVERIFY2(!usSalePdf.isEmpty(), "Missing US sale PDF");
+    QVERIFY2(!usRefundPdf.isEmpty(), "Missing US refund PDF");
+    QVERIFY2(!caRefundPdf.isEmpty(), "Missing CA refund PDF");
+    QVERIFY2(!frSalePdf.isEmpty(), "Missing FR VAT sale PDF");
+    QVERIFY2(!frRefundPdf.isEmpty(), "Missing FR VAT refund PDF");
+
+    // 1. US sale must NOT hijack CA's invoice number -900
+    QVERIFY2(!QFileInfo(usSalePdf).fileName().contains(QStringLiteral("-900")),
+             qPrintable(QStringLiteral("US sale hijacked CA invoice number: %1").arg(usSalePdf)));
+    // CA refund must reference CA's -900-R01
+    QVERIFY2(QFileInfo(caRefundPdf).fileName().startsWith(QStringLiteral("202610-OOS--AMZ-UNK-900-R01_")),
+             qPrintable(QStringLiteral("CA refund has wrong invoice number: %1").arg(caRefundPdf)));
+
+    // 2. US refund PDF must contain -29.99 USD, Pradize Flower Sandals, SHERMAN OAKS, => US
+    const QString usRefText = extractPdfText(usRefundPdf);
+    QVERIFY2(usRefText.contains(QStringLiteral("Pradize Flower Sandals")),
+             qPrintable(QStringLiteral("US refund PDF has wrong item:\n%1").arg(usRefText)));
+    QVERIFY2(usRefText.contains(QStringLiteral("-29.99")),
+             qPrintable(QStringLiteral("US refund PDF missing -29.99:\n%1").arg(usRefText)));
+    QVERIFY2(usRefText.contains(QStringLiteral("USD")),
+             qPrintable(QStringLiteral("US refund PDF missing USD:\n%1").arg(usRefText)));
+    QVERIFY2(usRefText.contains(QStringLiteral("SHERMAN OAKS")),
+             qPrintable(QStringLiteral("US refund PDF missing SHERMAN OAKS:\n%1").arg(usRefText)));
+    QVERIFY2(!usRefText.contains(QStringLiteral("Burkini")),
+             qPrintable(QStringLiteral("US refund PDF leaked CA Burkini:\n%1").arg(usRefText)));
+    QVERIFY2(!usRefText.contains(QStringLiteral("CAD")),
+             qPrintable(QStringLiteral("US refund PDF leaked CAD:\n%1").arg(usRefText)));
+    QVERIFY2(!usRefText.contains(QStringLiteral("Calgary")),
+             qPrintable(QStringLiteral("US refund PDF leaked Calgary:\n%1").arg(usRefText)));
+
+    // Verify persisted InvoicingInfo in Orders.db for NfCCrphxJ-refund
+    const auto persistedUsRef = orderManager.getInvoicingInfo(QStringLiteral("NfCCrphxJ-refund"));
+    QVERIFY(!persistedUsRef.isNull());
+    QCOMPARE(persistedUsRef->getCurrency(), QStringLiteral("USD"));
+    QCOMPARE(persistedUsRef->getItems().size(), 1);
+    QCOMPARE(persistedUsRef->getItems().first().getName(), QStringLiteral("Pradize Flower Sandals"));
+    QVERIFY(qAbs(persistedUsRef->getItems().first().getTotalTaxed() - (-29.99)) < 0.01);
+
+    // 3. FR VAT sale & refund must preserve 20% VAT (20.00 HT / 4.00 TVA / 24.00 TTC)
+    const QString frSaleText = extractPdfText(frSalePdf);
+    QVERIFY2(frSaleText.contains(QStringLiteral("Paris")), qPrintable(frSaleText));
+    QVERIFY2(frSaleText.contains(QStringLiteral("20.00 %")), qPrintable(frSaleText));
+    QVERIFY2(frSaleText.contains(QStringLiteral("Total HT 20.00 EUR")), qPrintable(frSaleText));
+    QVERIFY2(frSaleText.contains(QStringLiteral("TVA 4.00 EUR")), qPrintable(frSaleText));
+    QVERIFY2(frSaleText.contains(QStringLiteral("Total TTC 24.00 EUR")), qPrintable(frSaleText));
+
+    const QString frRefText = extractPdfText(frRefundPdf);
+    QVERIFY2(frRefText.contains(QStringLiteral("Paris")), qPrintable(frRefText));
+    QVERIFY2(frRefText.contains(QStringLiteral("20.00 %")), qPrintable(frRefText));
+    QVERIFY2(frRefText.contains(QStringLiteral("Total HT -20.00 EUR")), qPrintable(frRefText));
+    QVERIFY2(frRefText.contains(QStringLiteral("TVA -4.00 EUR")), qPrintable(frRefText));
+    QVERIFY2(frRefText.contains(QStringLiteral("Total TTC -24.00 EUR")), qPrintable(frRefText));
+
+    const auto persistedFrRef = orderManager.getInvoicingInfo(QStringLiteral("FRSHIP001-refund"));
+    QVERIFY(!persistedFrRef.isNull());
+    QCOMPARE(persistedFrRef->getItems().size(), 1);
+    QVERIFY(qAbs(persistedFrRef->getItems().first().getTotalUntaxed() - (-20.00)) < 0.01);
+    QVERIFY(qAbs(persistedFrRef->getItems().first().getTotalTaxes() - (-4.00)) < 0.01);
+    QVERIFY(qAbs(persistedFrRef->getItems().first().getTotalTaxed() - (-24.00)) < 0.01);
 }
 
 QTEST_MAIN(TestInvoicing)

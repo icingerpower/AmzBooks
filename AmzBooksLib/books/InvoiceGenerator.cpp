@@ -16,6 +16,7 @@
 #include "CountriesEu.h"
 #include "orders/InvoicingInfo.h"
 #include "orders/Address.h"
+#include "orders/Shipment.h"
 #include "ExceptionWithTitleText.h"
 
 // Static shortcut maps - centralized for easy maintenance
@@ -790,6 +791,226 @@ void InvoiceGenerator::generateInvoice(
         const QString recordId = shipmentId.isEmpty() ? orderId : shipmentId;
         orderManager.recordInvoicingInfo(recordId, &newInfo);
     }
+}
+
+InvoiceGenerator::BatchGenerationResult InvoiceGenerator::generateInvoices(
+    const QDir &outDir,
+    const QDate &fallbackDate,
+    const QHash<QString, QHash<QString, QHash<TaxResolver::TaxContext, OrderManager::ShipmentRefundsWithUpdates>>> &noInvoicesMap,
+    OrderManager &orderManager,
+    const std::function<bool(int, int)> &progressCallback)
+{
+    BatchGenerationResult res;
+
+    int totalSteps = 0;
+    for (auto chanIt = noInvoicesMap.cbegin(); chanIt != noInvoicesMap.cend(); ++chanIt) {
+        for (auto storeIt = chanIt.value().cbegin(); storeIt != chanIt.value().cend(); ++storeIt) {
+            for (auto ctxIt = storeIt.value().cbegin(); ctxIt != storeIt.value().cend(); ++ctxIt) {
+                for (bool needed : ctxIt.value().invoicesToDo) {
+                    if (needed) {
+                        totalSteps++;
+                    }
+                }
+            }
+        }
+    }
+
+    int currentStep = 0;
+    bool cancelled = false;
+    const Address emptyAddr("", "", "", "", "", "", "", "", "", "", "", "");
+
+    for (auto chanIt = noInvoicesMap.cbegin(); chanIt != noInvoicesMap.cend() && !cancelled; ++chanIt) {
+        const QString &channel = chanIt.key();
+        for (auto storeIt = chanIt.value().cbegin(); storeIt != chanIt.value().cend() && !cancelled; ++storeIt) {
+            const QString &store = storeIt.key();
+            for (auto ctxIt = storeIt.value().cbegin(); ctxIt != storeIt.value().cend() && !cancelled; ++ctxIt) {
+                const TaxResolver::TaxContext &taxContext = ctxIt.key();
+                const OrderManager::ShipmentRefundsWithUpdates &entry = ctxIt.value();
+
+                if (entry.shipmentsRefundsSameActivity.isEmpty()) {
+                    continue;
+                }
+
+                QDate date;
+                const auto &firstShipment = entry.shipmentsRefundsSameActivity.first();
+                if (firstShipment && !firstShipment->getActivities().isEmpty()) {
+                    date = firstShipment->getActivities().first().getDateTime().date();
+                }
+                if (!date.isValid()) {
+                    date = fallbackDate;
+                }
+
+                // Each order's existing sale invoice (if any) is resolved per-order inside
+                // getNextInvoiceNumbers via &orderManager. Never pass group-level
+                // entry.invoicingInfo here because multiple orders share the same bucket.
+                const std::optional<QString> existingNumber = std::nullopt;
+
+                QStringList shipmentIds;
+                QStringList activityIds;
+                QList<QDate> perEntryDates;
+                shipmentIds.reserve(entry.shipmentsRefundsSameActivity.size());
+                activityIds.reserve(entry.shipmentsRefundsSameActivity.size());
+                perEntryDates.reserve(entry.shipmentsRefundsSameActivity.size());
+                for (const auto &shipment : entry.shipmentsRefundsSameActivity) {
+                    if (shipment && !shipment->getActivities().isEmpty()) {
+                        const auto &firstAct = shipment->getActivities().first();
+                        shipmentIds.append(firstAct.getEventId());
+                        activityIds.append(firstAct.getActivityId());
+                        perEntryDates.append(firstAct.getDateTime().date());
+                    } else {
+                        shipmentIds.append(QString());
+                        activityIds.append(QString());
+                        perEntryDates.append(fallbackDate);
+                    }
+                }
+
+                const QStringList invoiceNumbers = getNextInvoiceNumbers(
+                    date, taxContext, channel, store, entry.invoicesToDo, existingNumber, shipmentIds,
+                    &orderManager, activityIds, perEntryDates);
+
+                for (int i = 0; i < entry.shipmentsRefundsSameActivity.size() && !cancelled; ++i) {
+                    if (!entry.invoicesToDo.value(i, false)) {
+                        continue;
+                    }
+                    if (progressCallback && !progressCallback(currentStep, totalSteps)) {
+                        cancelled = true;
+                        break;
+                    }
+                    currentStep++;
+
+                    const QString &invoiceNumber = invoiceNumbers.value(i);
+                    if (invoiceNumber.isEmpty()) {
+                        continue;
+                    }
+
+                    const auto &shipment = entry.shipmentsRefundsSameActivity[i];
+                    if (!shipment || shipment->getActivities().isEmpty()) {
+                        res.errors++;
+                        res.errorMsgs << tr("Empty activities");
+                        removeInvoiceByNumber(invoiceNumber);
+                        continue;
+                    }
+
+                    const auto &firstAct = shipment->getActivities().first();
+                    const QString &orderId = firstAct.getEventId();
+                    const QString &activityId = firstAct.getActivityId();
+                    if (activityId.isEmpty()) {
+                        res.errors++;
+                        res.errorMsgs << tr("Empty shipmentId");
+                        removeInvoiceByNumber(invoiceNumber);
+                        continue;
+                    }
+
+                    QSharedPointer<InvoicingInfo> info = orderManager.getInvoicingInfo(activityId);
+                    if (!info) {
+                        // Fallback for refunds/reversals that do not have their own row in
+                        // invoicing_infos: derive scaled line items from THIS order's own sale
+                        // (never from the shared bucket-level entry.invoicingInfo).
+                        const QSharedPointer<InvoicingInfo> saleInfo = orderManager.getInvoicingInfoByOrderId(orderId);
+                        if (saleInfo && !saleInfo->getItems().isEmpty()) {
+                            double targetTotalTaxed = 0.0;
+                            for (const auto &act : shipment->getActivities()) {
+                                targetTotalTaxed += act.getAmountTaxed();
+                            }
+                            double saleItemsTotalTaxed = 0.0;
+                            for (const auto &item : saleInfo->getItems()) {
+                                saleItemsTotalTaxed += item.getTotalTaxed();
+                            }
+                            if (qAbs(saleItemsTotalTaxed) > 0.001 && qAbs(targetTotalTaxed) > 0.001) {
+                                const double ratio = targetTotalTaxed / saleItemsTotalTaxed;
+                                QList<LineItem> scaledItems;
+                                scaledItems.reserve(saleInfo->getItems().size());
+                                for (const auto &item : saleInfo->getItems()) {
+                                    const double origUntaxed = item.getAmountUntaxed();
+                                    const double vatRate = (qAbs(origUntaxed) > 0.0001)
+                                        ? (item.getTaxes() / origUntaxed)
+                                        : 0.0;
+                                    const auto liRes = LineItem::create(
+                                        item.getSku(), item.getName(),
+                                        item.getAmountTaxed() * ratio, vatRate, item.getQuantity());
+                                    if (liRes.ok()) {
+                                        scaledItems.append(*liRes.value);
+                                    }
+                                }
+                                if (!scaledItems.isEmpty()) {
+                                    const auto derivedRes = InvoicingInfo::create(shipment.data(), scaledItems);
+                                    if (derivedRes.ok()) {
+                                        info = QSharedPointer<InvoicingInfo>::create(*derivedRes.value);
+                                        if (!saleInfo->getCurrency().isEmpty()) {
+                                            info->setCurrency(saleInfo->getCurrency());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!info) {
+                        res.errors++;
+                        res.errorMsgs << tr("Missing invoicing info for %1").arg(orderId);
+                        removeInvoiceByNumber(invoiceNumber);
+                        continue;
+                    }
+
+                    const QString &orderCurrency = firstAct.getCurrency();
+                    if (!orderCurrency.isEmpty() && info->getCurrency().isEmpty()) {
+                        info->setCurrency(orderCurrency);
+                    }
+
+                    const QSharedPointer<Address> addrPtr = orderManager.getAddressTo(orderId);
+                    const Address &addressTo = addrPtr ? *addrPtr : emptyAddr;
+                    const QDate invoiceDate = firstAct.getDateTime().date();
+
+                    QString sanitized = invoiceNumber;
+                    sanitized.replace('/', '-').replace('\\', '-');
+                    QString sanitizedOrderId = orderId;
+                    sanitizedOrderId.replace('/', '-').replace('\\', '-');
+                    const QString subDirName = QString("%1/%2")
+                        .arg(invoiceDate.year())
+                        .arg(invoiceDate.month(), 2, 10, QChar('0'));
+                    QDir subDir(outDir.filePath(subDirName));
+                    subDir.mkpath(".");
+                    const QString amountSuffix = buildAmountSuffix(
+                        *info, invoiceDate, m_companyInfos->getCurrency(), m_currencyRates);
+                    const QString pdfPath = subDir.absoluteFilePath(
+                        sanitized + "_" + sanitizedOrderId + amountSuffix + ".pdf");
+
+                    QString prevNumber;
+                    {
+                        const int rIdx = invoiceNumber.lastIndexOf("-R");
+                        if (rIdx != -1) {
+                            const QString suffix = invoiceNumber.mid(rIdx + 2);
+                            bool ok = false;
+                            suffix.toInt(&ok);
+                            if (ok) {
+                                prevNumber = invoiceNumber.left(rIdx);
+                            }
+                        }
+                    }
+
+                    try {
+                        generateInvoice(invoiceNumber, prevNumber, pdfPath,
+                                        addressTo, *info, orderId, orderManager,
+                                        invoiceDate, activityId);
+                        if (QFile::exists(pdfPath)) {
+                            res.generated++;
+                            res.generatedPdfPaths.append(pdfPath);
+                        } else {
+                            res.errors++;
+                            res.errorMsgs << tr("PDF not created for %1").arg(orderId);
+                            removeInvoiceByNumber(invoiceNumber);
+                        }
+                    } catch (const std::exception &ex) {
+                        qWarning() << "[generateInvoices] Failed for" << orderId << ":" << ex.what();
+                        res.errors++;
+                        res.errorMsgs << tr("Failed for %1: %2").arg(orderId, ex.what());
+                        removeInvoiceByNumber(invoiceNumber);
+                    }
+                }
+            }
+        }
+    }
+
+    return res;
 }
 
 // QAbstractTableModel implementation

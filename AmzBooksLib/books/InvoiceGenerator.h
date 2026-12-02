@@ -5,6 +5,8 @@
 #include <QDir>
 #include <QDate>
 #include <QHash>
+#include <QStringList>
+#include <functional>
 
 #include "TaxResolver.h"
 #include "TaxScheme.h"
@@ -77,6 +79,23 @@ public:
                                                // subsequent lookups via the shipment root ID
                                                // work correctly (avoids writing under the
                                                // Amazon order ID which is not a shipment root).
+
+    struct BatchGenerationResult {
+        int generated = 0;
+        int errors = 0;
+        QStringList errorMsgs;
+        QStringList generatedPdfPaths;
+    };
+
+    // Generates PDF invoices for all pending shipments/refunds in noInvoicesMap.
+    // progressCallback (optional) receives (currentStep, totalSteps) before each PDF
+    // and returns false to cancel generation.
+    BatchGenerationResult generateInvoices(
+        const QDir &outDir,
+        const QDate &fallbackDate,
+        const QHash<QString, QHash<QString, QHash<TaxResolver::TaxContext, OrderManager::ShipmentRefundsWithUpdates>>> &noInvoicesMap,
+        OrderManager &orderManager,
+        const std::function<bool(int, int)> &progressCallback = nullptr);
 
     // Regenerate PDFs for all invoice records whose date falls within [dateFrom, dateTo].
     // Retrieves InvoicingInfo and address from orderManager via the stored shipmentId.

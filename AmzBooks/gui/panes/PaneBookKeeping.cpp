@@ -857,11 +857,17 @@ void PaneBookKeeping::generateInvoicesWithSelection(std::optional<QSet<QString>>
 
     // 4. Count total invoices to generate (for the progress dialog)
     int totalSteps = 0;
-    for (auto chanIt = noInvoicesMap->cbegin(); chanIt != noInvoicesMap->cend(); ++chanIt)
-        for (auto storeIt = chanIt.value().cbegin(); storeIt != chanIt.value().cend(); ++storeIt)
-            for (auto ctxIt = storeIt.value().cbegin(); ctxIt != storeIt.value().cend(); ++ctxIt)
-                for (bool needed : ctxIt.value().invoicesToDo)
-                    if (needed) totalSteps++;
+    for (auto chanIt = noInvoicesMap->cbegin(); chanIt != noInvoicesMap->cend(); ++chanIt) {
+        for (auto storeIt = chanIt.value().cbegin(); storeIt != chanIt.value().cend(); ++storeIt) {
+            for (auto ctxIt = storeIt.value().cbegin(); ctxIt != storeIt.value().cend(); ++ctxIt) {
+                for (bool needed : ctxIt.value().invoicesToDo) {
+                    if (needed) {
+                        totalSteps++;
+                    }
+                }
+            }
+        }
+    }
 
     // 5. Set up the InvoiceGenerator with company info and currency rates
     QDir workingDir = WorkingDirectoryManager::instance()->workingDir();
@@ -872,199 +878,34 @@ void PaneBookKeeping::generateInvoicesWithSelection(std::optional<QSet<QString>>
     VatNumbersTable vatNumbers(workingDir);
     InvoiceGenerator generator(workingDir, &companyInfos, &companyAddress, &currencyRates, &vatNumbers);
 
-    // 6. Progress dialog
+    // 6. Progress dialog + delegate batch generation to InvoiceGenerator
     QProgressDialog progress(tr("Generating Invoices..."), tr("Cancel"), 0, totalSteps, this);
     progress.setWindowModality(Qt::WindowModal);
     progress.setMinimumDuration(0);
     QApplication::setOverrideCursor(Qt::WaitCursor);
-    int currentStep = 0;
-    int generated = 0;
-    int errors = 0;
-    QStringList errorMsgs;
 
-    // 7. Iterate channel → store → tax context → group of shipments
-    bool cancelled = false;
-    for (auto chanIt = noInvoicesMap->cbegin(); chanIt != noInvoicesMap->cend() && !cancelled; ++chanIt) {
-        const QString &channel = chanIt.key();
-        for (auto storeIt = chanIt.value().cbegin(); storeIt != chanIt.value().cend() && !cancelled; ++storeIt) {
-            const QString &store = storeIt.key();
-            for (auto ctxIt = storeIt.value().cbegin(); ctxIt != storeIt.value().cend() && !cancelled; ++ctxIt) {
-                if (progress.wasCanceled()) { cancelled = true; break; }
-
-                const TaxResolver::TaxContext &taxContext = ctxIt.key();
-                const OrderManager::ShipmentRefundsWithUpdates &entry = ctxIt.value();
-
-                if (entry.shipmentsRefundsSameActivity.isEmpty()) continue;
-
-                // Date: use first shipment's first activity date
-                QDate date;
-                const auto &firstShipment = entry.shipmentsRefundsSameActivity.first();
-                if (firstShipment && !firstShipment->getActivities().isEmpty())
-                    date = firstShipment->getActivities().first().getDateTime().date();
-                if (!date.isValid()) date = from;
-
-                // Preserve existing invoice number as base (for revisions)
-                std::optional<QString> existingNumber;
-                if (entry.invoicingInfo) {
-                    auto optNum = entry.invoicingInfo->getInvoiceNumber();
-                    if (optNum.has_value() && !optNum->isEmpty())
-                        existingNumber = optNum;
-                }
-
-                // Build per-entry shipment IDs, activity IDs, and dates so that:
-                //  - Entries from the same order share a base number.
-                //  - Entries from different orders each use their own date for the
-                //    invoice number prefix (YYYYMM), preventing 2025 orders from
-                //    receiving a 2026 invoice number when grouped with 2026 orders.
-                QStringList shipmentIds;
-                QStringList activityIds;
-                QList<QDate> perEntryDates;
-                shipmentIds.reserve(entry.shipmentsRefundsSameActivity.size());
-                activityIds.reserve(entry.shipmentsRefundsSameActivity.size());
-                perEntryDates.reserve(entry.shipmentsRefundsSameActivity.size());
-                for (const auto &shipment : entry.shipmentsRefundsSameActivity) {
-                    if (shipment && !shipment->getActivities().isEmpty()) {
-                        shipmentIds.append(shipment->getActivities().first().getEventId());
-                        activityIds.append(shipment->getActivities().first().getActivityId());
-                        perEntryDates.append(shipment->getActivities().first().getDateTime().date());
-                    } else {
-                        shipmentIds.append(QString());
-                        activityIds.append(QString());
-                        perEntryDates.append(from);
-                    }
-                }
-
-                // Generate invoice numbers for all shipments/refunds in this group.
-                // Pass m_orderManager so that refunds whose sale invoice was imported
-                // externally (e.g. Amazon FBA invoicing) receive -R01/-R02 suffixes
-                // relative to the existing sale invoice rather than new base numbers.
-                // Pass activityIds so that revision records store the per-activity ID
-                // (e.g. "3105_refund") for correct invoicingInfo lookup on regeneration.
-                QStringList invoiceNumbers = generator.getNextInvoiceNumbers(
-                    date, taxContext, channel, store, entry.invoicesToDo, existingNumber, shipmentIds,
-                    m_orderManager, activityIds, perEntryDates);
-
-                // Fallback address when none is recorded (e.g. manual service sales)
-                const Address emptyAddr("", "", "", "", "", "", "", "", "", "", "", "");
-
-                for (int i = 0; i < entry.shipmentsRefundsSameActivity.size() && !cancelled; ++i) {
-                    if (!entry.invoicesToDo.value(i, false)) continue;
-                    if (progress.wasCanceled()) { cancelled = true; break; }
-                    progress.setValue(currentStep++);
-
-                    const QString &invoiceNumber = invoiceNumbers.value(i);
-                    if (invoiceNumber.isEmpty()) continue;
-
-                    const auto &shipment = entry.shipmentsRefundsSameActivity[i];
-                    if (!shipment || shipment->getActivities().isEmpty()) {
-                        errors++;
-                        errorMsgs << tr("Empty activities");
-                        generator.removeInvoiceByNumber(invoiceNumber);
-                        continue;
-                    }
-
-                    const QString &orderId = shipment->getActivities().first().getEventId();
-                    const QString &activityId = shipment->getActivities().first().getActivityId();
-                    if (activityId.isEmpty()) {
-                        errors++;
-                        errorMsgs << tr("Empty shipmentId");
-                        generator.removeInvoiceByNumber(invoiceNumber);
-                        continue;
-                    }
-
-                    // Get InvoicingInfo per order (most precise), fallback to group-level info.
-                    // The existing info already contains line items and payment date; we only
-                    // add the invoice number — preserving all other recorded information.
-                    QSharedPointer<InvoicingInfo> info = m_orderManager->getInvoicingInfo(activityId);
-                    if (!info) {
-                        info = entry.invoicingInfo;
-                    }
-                    if (!info) {
-                        errors++;
-                        errorMsgs << tr("Missing invoicing info for %1").arg(orderId);
-                        generator.removeInvoiceByNumber(invoiceNumber);
-                        continue;
-                    }
-
-                    // Propagate the order currency so the PDF can show original + converted amounts.
-                    const QString &orderCurrency = shipment->getActivities().first().getCurrency();
-                    if (!orderCurrency.isEmpty() && info->getCurrency().isEmpty()) {
-                        info->setCurrency(orderCurrency);
-                    }
-
-                    const Address &addressTo = entry.addressTo ? *entry.addressTo : emptyAddr;
-                    auto invoiceDate = shipment->getActivities().first().getDateTime().date();
-
-                    // Sanitize invoice number for use as a filename
-                    QString sanitized = invoiceNumber;
-                    sanitized.replace('/', '-').replace('\\', '-');
-                    QString sanitizedOrderId = orderId;
-                    sanitizedOrderId.replace('/', '-').replace('\\', '-');
-                    QString subDirName = QString("%1/%2").arg(invoiceDate.year()).arg(invoiceDate.month(), 2, 10, QChar('0'));
-                    QDir subDir(outDir.filePath(subDirName));
-                    subDir.mkpath(".");
-                    const QString amountSuffix = InvoiceGenerator::buildAmountSuffix(
-                        *info, invoiceDate, companyInfos.getCurrency(), &currencyRates);
-                    const QString pdfPath = subDir.absoluteFilePath(sanitized + "_" + sanitizedOrderId + amountSuffix + ".pdf");
-
-                    // Set prevNumber only for actual revision invoices (suffix -R\d+),
-                    // not simply because this is the second shipment in the group.
-                    QString prevNumber;
-                    {
-                        const int rIdx = invoiceNumber.lastIndexOf("-R");
-                        if (rIdx != -1) {
-                            const QString suffix = invoiceNumber.mid(rIdx + 2);
-                            bool ok;
-                            suffix.toInt(&ok);
-                            if (ok) prevNumber = invoiceNumber.left(rIdx);
-                        }
-                    }
-
-                    try {
-                        // Pass activityId (shipment root ID) as the recording key so that
-                        // invoicing info is stored under the shipment root, not the Amazon
-                        // order ID. This ensures Phase-2 lookups in
-                        // get_channel_site_ShipmentAndRefundsNoInvoices find the invoice
-                        // via JOIN on COALESCE(root_id, id) = shipment_root_id.
-                        generator.generateInvoice(invoiceNumber, prevNumber, pdfPath,
-                                                   addressTo, *info, orderId, *m_orderManager,
-                                                   invoiceDate, activityId);
-                        if (QFile::exists(pdfPath)) {
-                            generated++;
-                        } else {
-                            // PDF was not written (e.g. disk full, invalid path).
-                            // Remove the prematurely-saved CSV record so the system
-                            // does not consider this invoice as having been generated.
-                            errors++;
-                            errorMsgs << tr("PDF not created for %1").arg(orderId);
-                            generator.removeInvoiceByNumber(invoiceNumber);
-                        }
-                    } catch (const std::exception &ex) {
-                        qWarning() << "[generateInvoices] Failed for" << orderId << ":" << ex.what();
-                        errors++;
-                        errorMsgs << tr("Failed for %1: %2").arg(orderId, ex.what());
-                        // Remove the CSV record allocated by getNextInvoiceNumbers so it
-                        // is not left as a ghost entry (present in invoices.csv but absent
-                        // from invoicing_infos and without a matching PDF on disk).
-                        generator.removeInvoiceByNumber(invoiceNumber);
-                    }
-                }
+    const auto batchRes = generator.generateInvoices(
+        outDir, from, *noInvoicesMap, *m_orderManager,
+        [&progress](int currentStep, int /*total*/) -> bool {
+            if (progress.wasCanceled()) {
+                return false;
             }
-        }
-    }
+            progress.setValue(currentStep);
+            return true;
+        });
 
     progress.setValue(totalSteps);
     QApplication::restoreOverrideCursor();
 
-    QString msg = tr("Generated %1 invoice(s).").arg(generated);
-    if (errors > 0) {
-        msg += tr("\n%1 error(s) occurred:\n").arg(errors);
-        int displayCount = qMin(10, errorMsgs.size());
+    QString msg = tr("Generated %1 invoice(s).").arg(batchRes.generated);
+    if (batchRes.errors > 0) {
+        msg += tr("\n%1 error(s) occurred:\n").arg(batchRes.errors);
+        const int displayCount = qMin(10, batchRes.errorMsgs.size());
         for (int i = 0; i < displayCount; ++i) {
-            msg += "- " + errorMsgs[i] + "\n";
+            msg += "- " + batchRes.errorMsgs[i] + "\n";
         }
-        if (errorMsgs.size() > 10) {
-            msg += tr("... and %1 more error(s)").arg(errorMsgs.size() - 10);
+        if (batchRes.errorMsgs.size() > 10) {
+            msg += tr("... and %1 more error(s)").arg(batchRes.errorMsgs.size() - 10);
         }
     }
     QMessageBox::information(this, tr("Invoice Generation Complete"), msg);

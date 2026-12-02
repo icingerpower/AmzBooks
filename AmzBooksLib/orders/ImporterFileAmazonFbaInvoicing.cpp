@@ -120,7 +120,7 @@ QCoro::Task<AbstractImporter::ReturnOrderInfos> ImporterFileAmazonFbaInvoicing::
     int idxAddr2 = getOptionalPos(QStringList{"Delivery Address 2", "Shipping Address 2"});
     int idxAddr3 = getOptionalPos(QStringList{"Delivery Address 3", "Shipping Address 3"});
     int idxCity = getOptionalPos(QStringList{"Delivery City/Town", "Shipping City"});
-    int idxCounty = getOptionalPos(QStringList{"Delivery County", "Shipping State/Province/Region"});
+    int idxCounty = getOptionalPos(QStringList{"Delivery County", "Shipping State/Province/Region", "Shipping State"});
     int idxPostcode = getOptionalPos(QStringList{"Delivery Postcode", "Shipping Postal Code"});
     int idxPhone = getOptionalPos(QStringList{"Delivery Phone Number", "Shipping Phone Number"});
     int idxEmail = getOptionalPos(QStringList{"Buyer E-mail", "Buyer Email", "Buyer Name"});

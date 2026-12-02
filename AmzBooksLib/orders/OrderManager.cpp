@@ -1452,6 +1452,46 @@ QCoro::Task<QString> OrderManager::tryRecordRefund(
 
         recordShipmentFromSource(orderId, &source, &refund, refundDate.isValid() ? refundDate : QDate::currentDate(), false);
 
+        // Also record negated/scaled InvoicingInfo for the refund when the refund was
+        // actually inserted (not suppressed by the cross-source duplicate guard) and the
+        // original shipment has line items.
+        const QString refundId = refund.getId();
+        if (containsShipmentOrRefund(refundId)) {
+            const QSharedPointer<InvoicingInfo> origInfo = getInvoicingInfo(info.id);
+            if (origInfo && !origInfo->getItems().isEmpty()) {
+                double origItemsTotal = 0.0;
+                for (const auto &item : origInfo->getItems()) {
+                    origItemsTotal += item.getTotalTaxed();
+                }
+                const double itemRatio = (qAbs(origItemsTotal) > 0.001) ? (amount / origItemsTotal) : ratio;
+                QList<LineItem> refundItems;
+                refundItems.reserve(origInfo->getItems().size());
+                for (const auto &item : origInfo->getItems()) {
+                    const double origUntaxed = item.getAmountUntaxed();
+                    const double vatRate = (qAbs(origUntaxed) > 0.0001)
+                        ? (item.getTaxes() / origUntaxed)
+                        : 0.0;
+                    const auto liRes = LineItem::create(
+                        item.getSku(), item.getName(),
+                        item.getAmountTaxed() * itemRatio, vatRate, item.getQuantity());
+                    if (liRes.ok()) {
+                        refundItems.append(*liRes.value);
+                    }
+                }
+                if (!refundItems.isEmpty()) {
+                    const auto invRes = InvoicingInfo::create(&refund, refundItems);
+                    if (invRes.ok()) {
+                        InvoicingInfo refundInv = *invRes.value;
+                        const QString refundCurrency = currency.isEmpty() ? origInfo->getCurrency() : currency;
+                        if (!refundCurrency.isEmpty()) {
+                            refundInv.setCurrency(refundCurrency);
+                        }
+                        recordInvoicingInfo(refundId, &refundInv);
+                    }
+                }
+            }
+        }
+
         return QString{}; // Success
     };
 
@@ -1736,7 +1776,7 @@ QSharedPointer<InvoicingInfo> OrderManager::getInvoicingInfo(const QString &ship
             "WHERE s.order_id = ? "
             "AND inv.json LIKE '%\"invoiceNumber\":%' "
             "AND inv.json NOT LIKE '%\"invoiceNumber\":null%' "
-            "ORDER BY s.event_date ASC LIMIT 1");
+            "ORDER BY COALESCE(s.is_refund, 0) ASC, s.event_date ASC LIMIT 1");
         qOrder.addBindValue(shipmentId);
         if (qOrder.exec() && qOrder.next()) {
             QJsonObject json = QJsonDocument::fromJson(qOrder.value(0).toString().toUtf8()).object();
@@ -2566,6 +2606,10 @@ OrderManager::get_channel_site_ShipmentAndRefundsNoInvoices(const QDate &dateFro
     // Per-order: first invJson that contains an invoice number (from the parent sale).
     QHash<QString, QString>   orderInvJson;
     QHash<QString, QString>   orderAddrJson;
+    // Track distinct orders per (channel, subchannel, TaxContext) bucket so that
+    // single-order fields (addressTo, invoicingInfo) are cleared whenever multiple
+    // orders share a bucket (preventing cross-order address/invoice contamination).
+    QHash<QString, QHash<QString, QHash<TaxResolver::TaxContext, QSet<QString>>>> bucketOrders;
 
     while (query.next()) {
         const QString id             = query.value("id").toString();
@@ -2644,21 +2688,32 @@ OrderManager::get_channel_site_ShipmentAndRefundsNoInvoices(const QDate &dateFro
             orderAddrJson[orderId] = addressJson;
 
             auto &entry = (*result)[channel][subchannel][ctx];
-            if (!addressJson.isEmpty()) {
-                QJsonObject addrObj = QJsonDocument::fromJson(addressJson.toUtf8()).object();
-                entry.addressTo = QSharedPointer<Address>::create(Address::fromJson(addrObj));
+            auto &ordersInBucket = bucketOrders[channel][subchannel][ctx];
+            ordersInBucket.insert(orderId);
+            if (ordersInBucket.size() == 1) {
+                if (!addressJson.isEmpty()) {
+                    const QJsonObject addrObj = QJsonDocument::fromJson(addressJson.toUtf8()).object();
+                    entry.addressTo = QSharedPointer<Address>::create(Address::fromJson(addrObj));
+                }
+            } else {
+                // Multiple distinct orders share this bucket: clear order-specific fields
+                // so callers must fetch addressTo / invoicingInfo per order.
+                entry.addressTo.reset();
+                entry.invoicingInfo.reset();
             }
         }
 
         // If this shipment has an invoice number and we haven't cached one yet for this
-        // order, use it as the representative invoicingInfo for the group.
+        // order, set entry.invoicingInfo only when this bucket contains a single order.
         if (!invJson.isEmpty() && orderInvJson[orderId].isEmpty()) {
-            QJsonObject invObj = QJsonDocument::fromJson(invJson.toUtf8()).object();
+            const QJsonObject invObj = QJsonDocument::fromJson(invJson.toUtf8()).object();
             if (invObj.contains("invoiceNumber") && !invObj.value("invoiceNumber").isNull()) {
                 orderInvJson[orderId] = invJson;
                 const OrderMeta &meta = orderMeta[orderId];
-                auto &entry = (*result)[meta.channel][meta.subchannel][meta.ctx];
-                entry.invoicingInfo = QSharedPointer<InvoicingInfo>::create(InvoicingInfo::fromJson(invObj));
+                if (bucketOrders[meta.channel][meta.subchannel][meta.ctx].size() == 1) {
+                    auto &entry = (*result)[meta.channel][meta.subchannel][meta.ctx];
+                    entry.invoicingInfo = QSharedPointer<InvoicingInfo>::create(InvoicingInfo::fromJson(invObj));
+                }
             }
         }
 
